@@ -1,133 +1,81 @@
-"""
-List command - Show all saved hosts with interactive connection
-"""
+"""Interactive host management with a plain table for redirected output."""
+import sys
 import typer
-from rich import print
+from rich.console import Console
 from rich.table import Table
-from ..database import load_database
+from rich.text import Text
+from ..database import load_database, save_database, database_lock
 from ..utils import connect_host
+from ..session import clear_session
+from ..picker import pick_host
 from .delete import delete_host
 from .update import update_host
+from .add import add_host
 
-def print_table():
-    """Helper to print the hosts table"""
-    database = load_database()
-    
+console = Console()
+
+
+def print_table(database=None):
+    database = load_database() if database is None else database
     if not database:
-        print("[yellow]No hosts saved yet.[/yellow]")
-        print("Use 'divein add' to add your first host.")
+        console.print("No hosts saved yet. Run 'divein add' to add your first host.")
         return False
-    
-    table = Table(title="Saved Hosts")
-    table.add_column("ID", style="cyan", no_wrap=True)
-    table.add_column("Nickname", style="magenta")
-    table.add_column("User@Host:Port", style="green")
-    
-    # Sort by ID
-    for host_id in sorted(database.keys()):
-        data = database[host_id]
-        username = data["username"]
-        host = data["host"]
-        port = data["port"]
-        nickname = data.get("nickname", "")
-        
-        connection_str = f"{username}@{host}:{port}"
-        
-        table.add_row(str(host_id), nickname, connection_str)
-    
-    print(table)
+    table = Table(title='Saved Hosts')
+    for label in ('ID', 'Nickname', 'User@Host:Port', 'Group', 'Favorite'):
+        table.add_column(label)
+    for identifier, host in sorted(database.items()):
+        table.add_row(str(identifier), Text(host.get('nickname', '')),
+                      Text(f"{host['username']}@{host['host']}:{host['port']}"),
+                      Text(host.get('group', '')), '★' if host.get('favorite') else '')
+    console.print(table)
     return True
 
+
+def set_preference(identifier, field, value):
+    with database_lock():
+        database = load_database()
+        if identifier not in database:
+            raise ValueError('This host was removed by another DiveIn process')
+        database[identifier][field] = value
+        save_database(database)
+
+
 def list_hosts():
-    """List all saved hosts with interactive connection"""
-    import click
-    import sys
-    
-    # Interactive connection loop
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print_table()
+        return
+    query, selected = '', None
     while True:
-        has_hosts = print_table()
-        if not has_hosts:
-            break
-            
-        sys.stdout.write("\nConnect (ID/Nickname), Delete ('rm <ID>'), Update ('u'), or 'q' to exit: ")
-        sys.stdout.flush()
-        
-        cmd_buffer = []
-        should_break = False
-        
-        while True:
-            char = click.getchar()
-            
-            # Hotkey: 'u' for update
-            if (char == 'u' or char == 'U') and not cmd_buffer:
-                print("\n")
-                target = typer.prompt("Enter Host ID or Nickname to update")
-                if update_host(target):
-                    print("\n")
-                    # Refresh table
-                    break
-                else:
-                    # If update cancelled or failed, just loop back
-                    print("\n")
-                    break
-
-            # Hotkey: 'q' to exit immediately if buffer is empty
-            if (char == 'q' or char == 'Q') and not cmd_buffer:
-                print("\n")
-                should_break = True
-                break
-                
-            # Handle Enter
-            if char == '\r' or char == '\n':
-                print("\n")
-                break
-            
-            # Handle Backspace
-            if char == '\x7f':
-                if cmd_buffer:
-                    cmd_buffer.pop()
-                    sys.stdout.write('\b \b')
-                    sys.stdout.flush()
-            # Handle printable
-            elif char.isprintable():
-                cmd_buffer.append(char)
-                sys.stdout.write(char)
-                sys.stdout.flush()
-        
-        if should_break:
-            break
-        
-        # If we broke out of inner loop due to update (buffer empty but action taken), continue outer loop
-        if not cmd_buffer:
-             continue
-             
-        choice = "".join(cmd_buffer).strip()
-        
-        if not choice:
+        database = load_database()
+        if not database:
+            console.print('\n[bold cyan]Welcome to DiveIn[/bold cyan]\nSave your first SSH host to get started.')
+            if not typer.confirm('Add your first host?', default=True):
+                return
+            add_host()
             continue
-            
-        if choice.lower() in ['exit', 'quit']:
-            break
-
+        action, selected, query = pick_host(database, query, selected)
         try:
-            # Handle Deletion
-            if choice.startswith("rm ") or choice.startswith("delete ") or choice.startswith("del "):
-                try:
-                    target = choice.split(" ", 1)[1]
-                    if delete_host(target):
-                        # Refresh table by looping again
-                        print("\n")
-                        continue
-                except IndexError:
-                    print("[red]Please specify an ID to delete (e.g., 'rm 1')[/red]")
-                    continue
-
-            # Try to connect
-            if connect_host(choice):
-                break
-                
-        except KeyboardInterrupt:
-            print("\nExiting...")
-            break
-        except Exception as e:
-            print(f"[bold red]Error: {e}[bold red]")
+            if action == 'quit':
+                clear_session()
+                return
+            if action == 'lock':
+                clear_session()
+                continue
+            if action == 'add':
+                add_host()
+            elif action == 'edit':
+                update_host(str(selected))
+            elif action == 'delete':
+                delete_host(str(selected))
+            elif action == 'favorite':
+                set_preference(selected, 'favorite', not database[selected].get('favorite', False))
+                continue
+            elif action == 'group':
+                group = typer.prompt('Group (type - to clear)', default=database[selected].get('group', ''), show_default=True)
+                set_preference(selected, 'group', '' if group == '-' else group)
+            elif action == 'connect':
+                connect_host(str(selected))
+            typer.prompt('Press Enter to return to your hosts', default='', show_default=False)
+        except (ValueError, OSError) as exc:
+            typer.echo(f'Error: {exc}', err=True)
+            typer.prompt('Press Enter to return to your hosts', default='', show_default=False)

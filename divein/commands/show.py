@@ -2,6 +2,7 @@
 Show command - Display detailed host information
 """
 from rich import print
+from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 from rich.console import Group
@@ -57,6 +58,8 @@ def show_hosts(identifier: str = typer.Argument(None, help="Host ID or Nickname"
         password = data.get("password")
         encrypted = data.get("encrypted_password")
         
+        nickname, username, host, ssh_key, handshake = map(escape, (nickname, username, host, ssh_key, handshake))
+
         # Build Content
         content_lines = []
         content_lines.append(f"[bold]Connection:[/bold] {username}@{host}:{port}")
@@ -67,7 +70,7 @@ def show_hosts(identifier: str = typer.Argument(None, help="Host ID or Nickname"
         elif encrypted:
             auth_info = "[green]Encrypted Password[/green] (Protected by Master Password)"
         elif password:
-             auth_info = f"[red]Plaintext Password:[/red] {password}"
+             auth_info = "[red]Legacy plaintext password (hidden; run divein migrate)[/red]"
         else:
              auth_info = "[dim]None[/dim]"
         content_lines.append(f"[bold]Authentication:[/bold] {auth_info}")

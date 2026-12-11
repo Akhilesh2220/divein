@@ -1,168 +1,97 @@
-"""
-Utility functions
-"""
+"""SSH connections using normal OpenSSH host verification."""
 import subprocess
-import shutil
+import time
 import typer
-from rich import print
-from .database import load_database
-from .crypto import decrypt_password
+from rich.console import Console
+
+print = Console().print
+from .database import load_database, save_database, database_lock, DatabaseError
+from .session import unlock_with_master
+from .validation import find_host, validate_host
+
 
 def connect_host(identifier):
-    """Connect to a host using SSH by ID or nickname"""
     database = load_database()
-    
-    # Find the host
-    host_data = None
-    host_id = None
-    
-    # Try to find by numeric ID first
-    if identifier.isdigit():
-        host_id = int(identifier)
-        if host_id in database:
-            host_data = database[host_id]
-    
-    # If not found by ID, try by nickname
-    if not host_data:
-        for id_num, data in database.items():
-            if data.get("nickname") == identifier:
-                host_data = data
-                host_id = id_num
-                break
-    
-    # If still not found, try by connection string
-    if not host_data:
-        for id_num, data in database.items():
-            if f"{data['username']}@{data['host']}" == identifier:
-                host_data = data
-                host_id = id_num
-                break
-    
-    if not host_data:
-        print(f"[bold red]Host '{identifier}' not found![/bold red]")
-        return False
-    
-    # Prepare SSH command
-    username = host_data["username"]
-    host = host_data["host"]
-    port = host_data["port"]
-    password = host_data.get("password")
-    encrypted_password = host_data.get("encrypted_password")
-    encryption_salt = host_data.get("encryption_salt")
-    ssh_key = host_data.get("ssh_key")
-    
-    ssh_command = ["ssh"]
-    auth_type = "Password" 
-    
-    # Add SSH key if provided (MUTUALLY EXCLUSIVE with password)
-    if ssh_key:
-        ssh_command.extend(["-i", ssh_key])
-        # Don't use password when SSH key is provided
-        auth_type = "SSH Key"
-    elif encrypted_password and encryption_salt:
-        auth_type = "Encrypted Password"
-        # Decrypt password
-        try:
-             # print(f"[yellow]This host is encrypted.[/yellow]")
-             master_password = typer.prompt("Enter Master Password", hide_input=True)
-             password = decrypt_password(encrypted_password, encryption_salt, master_password)
-             print("[green]Decrypted successfully![/green]")
-        except Exception:
-             print("[bold red]Failed to decrypt! Wrong master password?[/bold red]")
-             return False
-
-    elif password:
-         auth_type = "Plain Password"
-         # Warn user
-         # print("[red]Using insecure plaintext password[/red]")
-
-    
-    ssh_command.extend(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"])
-    
-    # Add port
-    ssh_command.extend(["-p", str(port)])
-    
-    # Add connection string
-    ssh_command.append(f"{username}@{host}")
-    
-    nickname = host_data.get("nickname", "")
-    display_name = f"{nickname}: {username}@{host}" if nickname else f"{username}@{host}"
-    
-    # print(f"Connecting to [bold cyan]{display_name}[/bold cyan] (ID: {host_id}, Auth: {auth_type})...")
-
-    # If we have a password (either plain or decrypted), we use pexpect to automate the login.
-    if (password) and not ssh_key:
-        try:
-            import pexpect
-            import struct
-            import fcntl
-            import termios
-            import sys
-            
-            # Spawn the ssh command
-            # We join the arguments into a single string for spawn, or pass list. List is safer.
-            # pexpect.spawn(command, args)
-            child = pexpect.spawn("ssh", ssh_command[1:], encoding='utf-8')
-            
-            # Expect either a password prompt OR a fingerprint confirmation (though strict check no should prevent it)
-            # We look for common patterns.
-            index = child.expect([
-                r"(?i)password:", 
-                r"(?i)continue connecting \(yes/no\)?",
-                pexpect.EOF,
-                pexpect.TIMEOUT
-            ], timeout=30)
-            
-            if index == 1:
-                # Fingerprint confirmation
-                # print("[yellow]New host fingerprint detected. Accepting...[/yellow]")
-                child.sendline("yes")
-                # Wait for password prompt again
-                index = child.expect([r"(?i)password:", pexpect.EOF, pexpect.TIMEOUT], timeout=30)
-                
-            if index == 0:
-                # Password prompt detected
-                # print("[dim]Sending password...[/dim]")
-                child.sendline(password)
-            elif index == 2:
-                print("[red]Connection closed unexpectedly.[/red]")
-                print(child.before)
-                return False
-            elif index == 3:
-                print("[red]Connection timed out waiting for prompt.[/red]")
-                print(f"[dim]Last output was: {child.before}[/dim]")
-                return False
-
-            # If we successfully sent the password (or didn't need to?), hand over control
-            # Resize the child window to match parent
-            def get_terminal_size():
-                s = struct.unpack('HH', fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, '1234'))
-                return s[0], s[1]
-                
-            try:
-                rows, cols = get_terminal_size()
-                child.setwinsize(rows, cols)
-            except:
-                pass
-
-            # Hand over control to user
-            child.interact()
-            return True
-
-        except ImportError:
-            print("[red]Error: pexpect not found. Please reinstall divein.[/red]")
-            return False
-        except Exception as e:
-            print(f"[bold red]SSH automation failed: {e}[/bold red]")
-            return False
-
-    # Fallback/Standard execution for SSH Key or if pexpect fails logic (though we return above)
     try:
-        subprocess.run(ssh_command)
-        return True
-    except KeyboardInterrupt:
-        print("\nConnection closed.")
-        return True
-    except Exception as e:
-        print(f"[bold red]SSH connection failed: {e}[/bold red]")
+        host_id = find_host(database, identifier)
+        host = database[host_id]
+        # Validate a copy: normalized paths must not alter authenticated metadata.
+        validated = validate_host(dict(host))
+        if host.get("password") or (host.get("encrypted_password") and host.get("encryption_version", 1) != 2):
+            raise ValueError("Legacy credential: run 'divein migrate' and review the saved destination first")
+        password = None
+        if host.get("encrypted_password") and not host.get("ssh_key"):
+            password, _ = unlock_with_master(host)
+        display = host.get("nickname") or host['host']
+        print(f"Connecting to {display} · {host['username']}@{host['host']}:{host['port']}", markup=False)
+        command = ["ssh", "-o", "StrictHostKeyChecking=ask"]
+        if validated.get("ssh_key"):
+            command.extend(["-i", validated["ssh_key"]])
+        command.extend(["-p", str(host["port"]), "-l", host["username"], "--", host["host"]])
+        if password is None:
+            result = subprocess.run(command)
+            if result.returncode:
+                print("SSH failed. Check the message above for host-key, network, or authentication details.", markup=False)
+            else:
+                print("Connection closed.")
+            if result.returncode == 0:
+                _record_connection(host_id, host)
+            return result.returncode == 0
+        command[1:1] = ["-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=1"]
+        success = _password_session(command, password)
+        if success:
+            _record_connection(host_id, host)
+        return success
+    except (ValueError, OSError) as exc:
+        print(str(exc), markup=False)
         return False
+
+
+def _password_session(command, password):
+    import pexpect
+    import shutil
+    child = None
+    try:
+        child = pexpect.spawn(command[0], command[1:], encoding="utf-8", codec_errors="replace")
+        size = shutil.get_terminal_size()
+        child.setwinsize(size.lines, size.columns)
+        # A known-hosts confirmation belongs to the user; never automatically say yes.
+        while True:
+            index = child.expect([r"(?i)password:", r"(?i)are you sure you want to continue connecting[^\r\n]*\?", pexpect.EOF, pexpect.TIMEOUT], timeout=30)
+            if index == 0:
+                child.sendline(password)
+                child.interact()
+                break
+            if index == 1:
+                print(child.before + child.after, markup=False)
+                if not typer.confirm("Trust this SSH host key? Verify its fingerprint first", default=False):
+                    return False
+                child.sendline("yes")
+                continue
+            if index == 2:
+                print(child.before or "SSH connection closed.", markup=False)
+                break
+            print("SSH timed out waiting for authentication.")
+            return False
+        child.close()
+        success = child.exitstatus == 0 and child.signalstatus is None
+        print("Connection closed." if success else "SSH failed. Check the SSH output above for details.")
+        return success
+    except (pexpect.ExceptionPexpect, OSError) as exc:
+        print(f"SSH connection failed: {exc}", markup=False)
+        return False
+    finally:
+        if child is not None and child.isalive():
+            child.close(force=True)
+
+
+def _record_connection(identifier, connected_host):
+    try:
+        with database_lock():
+            database = load_database()
+            current = database.get(identifier)
+            if current is not None and all(current.get(field) == connected_host.get(field) for field in ('username', 'host', 'port')):
+                current['last_connected'] = time.time()
+                save_database(database)
+    except (DatabaseError, OSError) as exc:
+        print(f'Connected successfully, but could not update recent hosts: {exc}', markup=False)
